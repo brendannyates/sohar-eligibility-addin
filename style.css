@@ -853,3 +853,18 @@ body:has(> .boot:not([hidden])) { overflow: hidden; }
 .cfg-lookbar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin: 4px 0; }
 .cfg-scroll { max-height: 320px; overflow: auto; }
 .cfg-msg.warn { color: var(--warn); }
+
+/* v0.33 patient lookup: pane section and the full-screen bar under the search box */
+.lookup-row { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.lookup-row .grow { flex: 1 1 160px; display: grid; gap: 4px; }
+.lookup-row input { width: 100%; }
+.lookup-hit + .lookup-hit { margin-top: 8px; }
+div.lookup-hit { padding: 8px 10px; border: 1px solid var(--t-line); border-radius: 10px; background: var(--t-raised); }
+div.lookup-hit p { margin: 0 0 4px; }
+.lookup-pol { margin: 0 0 4px; padding-left: 18px; }
+.lookup-bar { margin: 8px 0 0; padding: 8px 12px; border: 1px dashed var(--t-line2); border-radius: 10px; background: var(--t-sunken); }
+.lookup-bar p { margin: 0 0 6px; }
+.lookup-hits { display: flex; flex-wrap: wrap; gap: 8px; }
+button.lookup-hit { display: inline-flex; gap: 6px; align-items: center; min-height: 36px; padding: 0 12px; border: 1px solid var(--t-line2); border-radius: 10px; background: var(--t-raised); color: var(--t-fg); }
+button.lookup-hit:hover { border-color: var(--t-primary); }
+button.lookup-hit + button.lookup-hit { margin-top: 0; }

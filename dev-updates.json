@@ -1,6 +1,16 @@
 {
   "updates": [
     {
+      "id": "2026-12-08-fast-open",
+      "date": "2026-12-08",
+      "bullets": [
+        "Changed: Sohar Results and full screen show only patients on the most recently uploaded appointment list. Results with no MRN or no matching patient, and Test patients, are left off. Every check is still kept in the history.",
+        "New: Look up a patient. Type an MRN or LASFIR in the pane's Look up a patient section, or in full screen's search, to see every Sohar check on file, for patients not on the list too.",
+        "Changed: Full screen opens right away. It shows what the pane already has instead of reading the workbook again, and its refresh button shows the pane's latest. To read the workbook again, press refresh in the pane.",
+        "Changed: The pane opens faster. Each sheet is read once per refresh."
+      ]
+    },
+    {
       "id": "2026-11-13-rotation-estimates",
       "date": "2026-11-13",
       "bullets": [

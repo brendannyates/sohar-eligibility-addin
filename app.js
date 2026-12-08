@@ -1,7 +1,7 @@
 /* app.js — wires the pane to core.js (logic) and excel.js (workbook). */
 (function () {
   'use strict';
-  const VERSION = '0.32.0';
+  const VERSION = '0.33.0';
   const ADDIN_ID = '9786ae8a-f258-4f2c-9627-4c6f0f25db7e';
   const C = window.SoharCore;
   const R = window.SoharRules;
@@ -12,6 +12,8 @@
   const REC = window.SoharRecord; // one record per patient and Sohar Flow results (v0.20, record.js)
   const AU = window.SoharAudit; // saved account audits (v0.23.3, audit.js): column lists and the merge
   let X = null; // SoharExcel when running inside Excel; demo adapter otherwise
+  // v0.33: returned by a guard()-wrapped action that changed none of the pane's data (or already rebuilt full screen's).
+  const KEEP = Symbol('full screen data still current');
 
   const state = { rows: null, detection: null, cfg: null, payerMap: null, soharPayers: null, patients: null, review: null, exports: null, results: null, resultsAsOf: null, tasks: null, ir: null, discoveryVerify: null, pendingFocus: '', demo: false,
     flags: new Map(), clinic: null, evidence: null, clinicFile: false, clinicFilter: '',
@@ -142,6 +144,7 @@
     b.disabled = true; b.classList.add('spin');
     await guard(async () => { setStatus('Refreshing from this workbook…', ''); await loadConfig(); await refreshAll();
       if ($('btnBuild').disabled) setStatus('Refreshed. No usable report has been uploaded yet; see step 1.', 'bad');
+      return KEEP; // refreshAll built full screen's data from what it read
     }, 'scanResult');
     b.disabled = false; b.classList.remove('spin');
   }
@@ -220,6 +223,17 @@
 
   /** Scan the Import sheet, build the patient list and Sohar imports, then re-match saved Sohar and IR uploads. */
   async function refreshAll() {
+    // v0.33: each table is read once for the whole refresh (excel.js read cache), and full screen's data is built at the end.
+    const own = !!X.beginReadCache && !X.readCacheOn();
+    if (own) X.beginReadCache();
+    try { await refreshAllNow(); } finally { if (own) X.endReadCache(); }
+    return KEEP; // guard: the refresh built full screen's data itself
+  }
+  async function refreshAllNow() {
+    const t0 = performance.now();
+    stepClock.list = []; stepClock.what = '';
+    state.q = {}; state.uploads = null; state.full = null; // Power Query tables and saved uploads: read again on this refresh
+    state.lookupUploads = null;
     if (state.fees) state.fees.loaded = false; // fee estimates (On only): pick up edits made on the fee sheets
     if (X.takeUnchanged) X.takeUnchanged(); // count only this refresh's saves left alone (stampUpdated)
     // state.step names the step running, so an error says where loading stopped (errText).
@@ -229,6 +243,7 @@
     if ($('btnBuild').disabled) { step(''); await loadInbox(); return; }
     step('building the patient list and Sohar imports'); await build({ deferRules: true });
     step('reading the saved Sohar results'); const saved = await X.readUploads();
+    state.uploads = saved;
     let did = 'patient list and Sohar imports built';
     if (saved.length) {
       $('resultsResult').innerHTML = '';
@@ -243,10 +258,15 @@
     }
     step('checking the rules'); await refreshRules();
     step('reading the clinic inbox'); await loadInbox(); // after the tasks are built: its count is a dry run of the merge against them
-    step('');
     const last = saved.map((s) => String(s.Uploaded || '')).sort().pop();
     state.lastSohar = last || ''; // the "Last updated" pill in full screen
-    await stampUpdated(`${did}${last ? `. Last Sohar upload ${fmtStamp(new Date(last))}` : ''}`);
+    // v0.33: full screen's data, built now (from the reads already made) so opening full screen only hands it over.
+    step('getting full screen ready'); await fullData().catch((e) => console.warn('full screen data not built', e));
+    step('');
+    const secs = Math.round((performance.now() - t0) / 100) / 10;
+    console.info(`Sohar: refreshed in ${secs} s`, stepClock.list);
+    await stampUpdated(`${did}${last ? `. Last Sohar upload ${fmtStamp(new Date(last))}` : ''} (loaded in ${secs} s)`);
+    if (dlg) await sendToDialog(await fullData()).catch(() => {}); // full screen open: show it the new data
   }
 
   /** Record when the workbook was last brought up to date (Config "Last updated") and say so in the header. */
@@ -331,6 +351,12 @@
 
   function wire() {
     $('btnScan').addEventListener('click', () => guard(refreshAll, 'scanResult'));
+    // v0.33 patient lookup (reads only: full screen's data stays as it is)
+    $('lookupForm').addEventListener('submit', (e) => { e.preventDefault(); guard(async () => { await paneLookup(); return KEEP; }, 'lookupResult'); });
+    $('lookupResult').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-lookup-full]');
+      if (b) guard(async () => { await openFull(`lookup:${b.dataset.lookupFull}`); return KEEP; }, 'lookupResult');
+    });
     $('btnBuild').addEventListener('click', () => guard(build, 'buildResult'));
     $('skipBox').addEventListener('click', (e) => {
       const b = e.target.closest('button');
@@ -440,7 +466,9 @@
   /** The newest refresh of the queries this add-in reads, and any query error, for step 1 and the full-screen pill. */
   async function queryStatus() {
     if (state.demo) return state.demoQueries || null;
-    const qs = X.readQueryStatus ? await X.readQueryStatus() : null;
+    state.q = state.q || {};
+    if (!('#status' in state.q)) state.q['#status'] = X.readQueryStatus ? await X.readQueryStatus() : null;
+    const qs = state.q['#status'];
     if (!qs || !qs.length) return qs ? { at: '', errors: [], count: 0 } : null;
     const at = qs.map((q) => q.refreshDate).filter(Boolean).sort()[0] || ''; // the oldest: one stale query makes the data stale
     return { at, errors: qs.filter((q) => q.error).map((q) => `${q.name}: ${q.error}`), count: qs.length };
@@ -1844,7 +1872,7 @@
   /** v0.32: the rotation's Eligibility Checks rows (Power Query, tblEligibilityChecks); [] when the query is not set up. */
   async function ledgerRows() {
     if (state.demo) return (state.demoQuery && state.demoQuery.ledger) || state.demoLedger || (state.demoLedger = demoLedger());
-    return (await X.readQueryTable('ledger').catch(() => null)) || [];
+    return (await queryRows('ledger')) || [];
   }
   const mrnKey = (m) => String(m ?? '').trim().replace(/^0+/, '');
   const NOT_BOOKED = /cancel|no.?show|resched|deleted|bumped/i;
@@ -2127,6 +2155,12 @@
 
   /** Match Sohar files to the Import report, write Sohar Results + NextGen Tasks, return a summary (HTML). Shared by pane and full screen. */
   async function processResults(list, onStep) {
+    // v0.33: an upload on its own reads each table once too (a refresh already has the cache on).
+    const own = !!X.beginReadCache && !X.readCacheOn();
+    if (own) X.beginReadCache();
+    try { return await processResultsNow(list, onStep); } finally { if (own) X.endReadCache(); state.full = null; }
+  }
+  async function processResultsNow(list, onStep) {
     const step = (m) => { progress(m); if (onStep) onStep(m); };
     // Say what each file was recognised as, so a wrong or unreadable file is obvious.
     for (const f of list) {
@@ -2140,6 +2174,7 @@
     let refs = null;
     try { refs = await X.readSoharRefs(); } catch (e) { console.error(e); note('resultsResult', `Sohar Refs not read (rows with blank identifiers may not match this time): ${e.message}`, 'warn'); }
     const saved = await X.readUploads();
+    state.uploads = saved;
     const first = C.accumulateResults(saved, list, '', refs || []);
     if (list.length && !first.added && !first.replaced) throw new Error(`None of these files look like a Sohar verification or discovery output${first.unknownFiles.length ? ` (${first.unknownFiles.join(', ')})` : ''}.`);
     if (!first.files.length) return '';
@@ -2158,6 +2193,7 @@
     if (list.length) {
       step(`${acc.added} new result${acc.added === 1 ? '' : 's'}${acc.replaced ? `, ${acc.replaced} replaced` : ''}; ${acc.saved.length} saved in this workbook.`);
       await X.writeUploads(C.UPLOAD_COLS, cr.saved); // saved even when the report is missing: it matches once it is back
+      state.uploads = cr.saved; state.lookupUploads = null;
       state.lastSohar = new Date().toISOString();
     }
     if (res.error) throw new Error(res.error);
@@ -2183,12 +2219,19 @@
     // v0.32 (Brendan, 11/13): the rotation's checks (Power Query's Eligibility Checks) join Sohar Results, history, the
     // patient view and the exports, so clinics the Import report leaves out still show. Never NextGen tasks or payer
     // outcomes: those stay on the Import's own results (res.results), and the rotation writes its own tasks.
-    const fromRotation = REC.withEstimates(REC.ledgerResults(await ledgerRows(), res.results, { asOf: res.asOf || localToday() })
-      .map((r) => ({ ...r, Pills: pillsFor(C.keyOf(r)) })), flowNow);
+    // v0.33 (Brendan, 12/8): Sohar Results, full screen and the tasks hold only patients on the most recently uploaded
+    // appointment list (by MRN), never a row with no MRN or no patient, and no Test patients. Every result still feeds
+    // Verification History, the outcomes ledger and Sohar Refs below; the patient lookup reaches the rest.
+    const listPatients = res.patients || state.patients || [];
+    const listed = REC.relevantResults(res.results, listPatients);
+    const fromRotation = REC.relevantResults(REC.withEstimates(REC.ledgerResults(await ledgerRows(), res.results, { asOf: res.asOf || localToday() })
+      .map((r) => ({ ...r, Pills: pillsFor(C.keyOf(r)) })), flowNow), listPatients);
     if (fromRotation.length) step(`${fromRotation.length} check${fromRotation.length === 1 ? '' : 's'} from the rotation's Eligibility Checks added (Source Rotation).`);
-    const shown = res.results.concat(fromRotation);
+    const shown = listed.concat(fromRotation);
+    const left = res.results.length - listed.length;
+    if (left) step(`${left} saved result${left === 1 ? '' : 's'} left off Sohar Results: not on the current appointment list, no MRN, or a Test patient. Look them up by MRN or LASFIR.`);
     await X.writeResults(RESULT_SHEET_COLS(), shown);
-    const tasks = C.keepDone(C.buildTasks(res.results, await taskOpts(res.results)), await X.readTasks());
+    const tasks = C.keepDone(C.buildTasks(listed, await taskOpts(listed)), await X.readTasks());
     step(`Writing ${tasks.length} rows to the NextGen Tasks sheet…`);
     await X.writeTasks(C.TASK_COLS, tasks);
     if (res.perToKey) state.perToKey = res.perToKey;
@@ -2599,6 +2642,7 @@
     if (Date.now() - clearArmed > 5000) { clearArmed = Date.now(); $('btnClearSaved').textContent = 'Click again to clear'; setTimeout(() => { $('btnClearSaved').textContent = 'Clear saved Sohar results'; }, 5000); return; }
     clearArmed = 0;
     await X.writeUploads(C.UPLOAD_COLS, []);
+    state.uploads = []; state.lookupUploads = null;
     $('btnClearSaved').textContent = 'Clear saved Sohar results';
     note('resultsResult', 'Saved Sohar results cleared. The next upload starts fresh; the sheets stay as they are until then. The payer outcomes ledger (payer learning) and the Sohar ref memory are kept.', 'ok');
   }
@@ -2637,7 +2681,7 @@
     box.innerHTML = `<p class="ok">${esc(lead || `${records.length} saved insurance-related IR items. `)}${ir.length} have a Sohar result and are on the IR Cross-Ref sheet.</p>
       <p>${Object.entries(by).map(([k, v]) => `${esc(k)}: ${v}`).join(' · ') || 'No insurance-related items with a Sohar result.'}</p>`;
     $('btnCopyIr').disabled = false; $('btnDlIr').disabled = false;
-    if (dlg) await sendToDialog(await payload());
+    if (dlg) { invalidateFull(); await sendToDialog(await fullData()); }
   }
   async function currentIr() {
     if (state.ir) return state.ir;
@@ -2722,10 +2766,77 @@
       // v0.31: the Config tab (same section as the pane) and the Import tab's daily NextGen list.
       config: configPayload(), daily: state.daily || null,
       // v0.31: every check per policy (Verification History + the rotation's Patient History) for the patient view.
-      checks: { history: await currentHistory(), patient: state.demo ? [] : ((await X.readQueryTable('history').catch(() => null)) || []) },
+      // v0.33: only for the patients in the results (the lookup brings anyone else's on demand).
+      checks: await listChecks(),
     };
     if (feesOn()) base.fees = feePayload(); // fee estimates (v0.11): only when On
     return base;
+  }
+  /** v0.33: Verification History and Patient History rows for the MRNs in the results only. */
+  async function listChecks() {
+    const keys = new Set((state.results || []).map((r) => mrnKey(r.MRN)).filter(Boolean));
+    const mine = (rows) => (rows || []).filter((r) => keys.has(mrnKey(r.MRN)));
+    return { history: mine(await currentHistory()), patient: state.demo ? [] : mine(await queryRows('history')) };
+  }
+  /**
+   * v0.33: a Power Query table read once per refresh (state.q, emptied when a refresh starts), so full screen's data and
+   * the lookup come from memory. null when the query is not set up.
+   */
+  async function queryRows(kind) {
+    if (state.demo) return (state.demoQuery && state.demoQuery[kind]) || null;
+    state.q = state.q || {};
+    if (!(kind in state.q)) state.q[kind] = X.readQueryTable ? await X.readQueryTable(kind).catch(() => null) : null;
+    return state.q[kind];
+  }
+  /**
+   * v0.33: full screen's data. Built once (at the end of a refresh, or on the first ask after a change) and kept in
+   * state.full, so opening full screen or its ⟳ only hands it over: no workbook read, no rebuild. Anything that changes
+   * the pane's data empties it (guard, fromDialog, processResults); `who` is always the pane's current one.
+   */
+  async function fullData(focus) {
+    if (!state.full) {
+      const t0 = performance.now();
+      state.full = await payload();
+      const size = JSON.stringify(state.full).length;
+      console.info(`Sohar: full screen data built in ${Math.round(performance.now() - t0)} ms, ${Math.round(size / 1024)} KB, ${Math.ceil(size / 20000)} pieces`);
+    }
+    return { ...state.full, focus: focus || '', who: { name: who.name, users: whoList(), here: whoRead().used } };
+  }
+  function invalidateFull() { state.full = null; }
+  /**
+   * v0.33 patient lookup (Brendan, 12/8): any MRN or LASFIR, on the list or not, across Verification History, the
+   * rotation's Patient History and every saved Sohar upload (record.lookupHistory). From memory after the first ask;
+   * a refresh or an upload empties it. LASFIR and MRN only: names never leave the pane.
+   */
+  async function lookupPatient(q) {
+    if (!state.lookupUploads) {
+      if (!state.uploads) state.uploads = await X.readUploads().catch((e) => { console.error(e); return null; });
+      if (!state.lookupRefs) state.lookupRefs = state.demo ? [] : await X.readSoharRefs().catch(() => []);
+      state.lookupUploads = REC.historyFromUploads(state.uploads || [], { mrnSince: state.cfg && state.cfg.mrnSince, refs: state.lookupRefs, approachingPct: state.cfg && state.cfg.approachingPct });
+    }
+    const onList = new Set((state.results || []).map((r) => mrnKey(r.MRN)).filter(Boolean));
+    return REC.lookupHistory(q, { history: await currentHistory(), patient: (await queryRows('history')) || [], uploads: state.lookupUploads })
+      .map((m) => ({ ...m, onList: onList.has(m.mrn) }));
+  }
+  const checkDay = (v) => { const t = C.soharTime(v); return isNaN(t) ? String(v || '') : new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }); };
+  /** v0.33: the pane's lookup: each match's latest check per policy, and full screen for the whole history. */
+  async function paneLookup() {
+    const q = $('lookupText').value.trim(), box = $('lookupResult');
+    if (!q) { box.innerHTML = ''; return; }
+    box.innerHTML = '<p class="hint">Searching every Sohar check on file…</p>';
+    const ms = await lookupPatient(q);
+    if (!ms.length) { box.innerHTML = `<p class="hint">No Sohar checks on file for “${esc(q)}”. Use an MRN, or 3 or more letters of a LASFIR.</p>`; return; }
+    box.innerHTML = ms.map((m) => {
+      const tl = REC.policyTimeline(m.history, m.patient, m.mrn);
+      const line = (g) => {
+        const r = g.rows[0];
+        const money = [r['Deductible Remaining'] !== '' && r['Deductible Remaining'] != null ? `deductible left ${usd(r['Deductible Remaining'])}` : '', r['OOP Remaining'] !== '' && r['OOP Remaining'] != null ? `OOP left ${usd(r['OOP Remaining'])}` : ''].filter((x) => x && !/\$$/.test(x));
+        return `<li><b>${esc(g.payer || 'Unknown payer')}</b>: ${esc(r['Sohar Status'] || '—')} · ${esc(checkDay(r['Pulled At']))}${money.length ? ` · ${esc(money.join(', '))}` : ''}</li>`;
+      };
+      return `<div class="lookup-hit"><p><b>${esc(m.lasfir || '—')}</b> · MRN ${esc(m.mrn)} · ${m.count} check${m.count === 1 ? '' : 's'} · ${m.onList ? '<span class="ok">On the current list</span>' : '<span class="hint">Not on the current list</span>'}</p>
+        <ul class="lookup-pol">${tl.map(line).join('')}</ul>
+        <button type="button" class="link" data-lookup-full="${esc(m.mrn)}">Open in full screen</button></div>`;
+    }).join('') + (ms.length >= 25 ? '<p class="hint">Showing the first 25. Type more of the LASFIR, or the MRN.</p>' : '');
   }
   /** The ledger columns the patient timeline shows, for patients with a Sohar result only. */
   const TIMELINE_OUTCOME_COLS = ['MRN', 'Kind', 'Sohar Status', 'Sohar Date', 'Returned Payer', 'NextGen Payer', 'Signal'];
@@ -2747,7 +2858,8 @@
     const pers = new Set(state.results.map((r) => String(r['Per Nbr'] || '')).filter(Boolean));
     const prof = REC.profiles(state.rows, det, pers);
     const records = new Map();
-    for (const s of await X.readUploads().catch((e) => { console.error(e); return []; })) records.set(String(s.Key), s.Record);
+    if (!state.uploads) state.uploads = await X.readUploads().catch((e) => { console.error(e); return null; });
+    for (const s of state.uploads || []) records.set(String(s.Key), s.Record);
     for (const [per, p] of prof) {
       out[per] = { genderIdentity: p.genderIdentity, currentGender: p.currentGender, pronouns: p.pronouns, prevLastName: p.prevLastName ? 'on file' : '',
         // Always LASFIR, the patient's too when they are their own guarantor.
@@ -2816,7 +2928,7 @@
   /** Patient key (MRN) -> the patient's notes (record.patientNotes, one list per patient), for patients with a Sohar result. */
   /** Per patient key: {tickets, balance, notes} from the Power Query tables and the Financial Notes sheet. */
   async function billingByKey() {
-    const read = async (kind) => (state.demo ? (state.demoQuery && state.demoQuery[kind]) || [] : (await X.readQueryTable(kind).catch(() => null)) || []);
+    const read = async (kind) => (await queryRows(kind)) || [];
     const tickets = await read('tickets'), balances = await read('balances'), fnotes = await currentFinancialNotes();
     const out = {}, today = new Date();
     for (const r of state.results || []) {
@@ -2829,7 +2941,7 @@
   }
   /** The open tickets for the Billing tickets tab: only the columns it shows. */
   async function ticketRowsForView() {
-    const rows = state.demo ? (state.demoQuery && state.demoQuery.tickets) || [] : (await X.readQueryTable('tickets').catch(() => null)) || [];
+    const rows = (await queryRows('tickets')) || [];
     const keep = ['Ticket Id', 'Submitted', 'Clinic', 'LASFIR', 'MRN', 'Status', 'Task Type', 'Confirmation Due', 'Resolution Due', 'Last Reply At'];
     return rows.map((r) => Object.fromEntries(keep.map((c) => [c, r[c] == null ? '' : r[c]])));
   }
@@ -2921,7 +3033,7 @@
     const url = window.DevUpdates ? DevUpdates.dialogUrl(page) : new URL(page, location.href).href;
     if (state.demo) { showFloat(url + (feesOn() ? '&fees=1' : '') + (focus ? `#${focus}` : '')); return; } // browser preview: the same float, drawn in the page
     if (!Office.context.requirements.isSetSupported('DialogApi', '1.2')) throw new Error('This version of Excel cannot open the full-screen window (needs DialogApi 1.2). Use the Sohar Results and NextGen Tasks sheets.');
-    if (dlg) { await sendToDialog(await payload(focus)); return; }
+    if (dlg) { await sendToDialog(await fullData(focus)); return; }
     state.pendingFocus = focus || '';
     Office.context.ui.displayDialogAsync(url, { height: 95, width: 95, displayInIframe: true }, (r) => {
       if (r.status !== Office.AsyncResultStatus.Succeeded) {
@@ -2937,16 +3049,26 @@
 
   /** v0.31: a file sent from full screen ({name, text} or {name, base64}) as a File, so the pane's own upload paths read it. */
   const fileOf = (f) => (f.text != null ? new File([f.text], f.name, { type: 'text/csv' }) : new File([base64Bytes(f.base64)], f.name));
+  // v0.33: messages from full screen that change nothing in the pane's data, so full screen's cached data stays.
+  const DIALOG_READ_ONLY = new Set(['ready', 'close', 'theme', 'refresh', 'lookup', 'export', 'export-html', 'goto', 'clinic-file', 'ctt-file']);
   async function fromDialog(raw) {
     const m = take(raw);
-    if (!m) return;
-    if (window.DevUpdates && DevUpdates.receive(m)) return; // a Dev Update dismissed in full screen
-    if (m.type === 'ready') { await sendToDialog(await payload(state.pendingFocus)); state.pendingFocus = ''; }
+    if (!m) return KEEP;
+    if (window.DevUpdates && DevUpdates.receive(m)) return KEEP; // a Dev Update dismissed in full screen
+    const readOnly = DIALOG_READ_ONLY.has(m.type);
+    if (!readOnly) invalidateFull(); // what this message changes is rebuilt into the data sent back below
+    await fromDialogNow(m);
+    return readOnly ? KEEP : undefined;
+  }
+  async function fromDialogNow(m) {
+    if (m.type === 'ready') { await sendToDialog(await fullData(state.pendingFocus)); state.pendingFocus = ''; }
     else if (m.type === 'close') { if (dlg) dlg.close(); dlg = null; if (window.DevUpdates) DevUpdates.setSend(null); }
     else if (m.type === 'theme') { if (TH) TH.set(m.theme); } // light / dark switched in full screen
-    else if (m.type === 'refresh') { // full screen's ⟳
-      await refreshPane();
-      try { await sendToDialog({ ...(await payload()), notice: { ok: true, text: 'Refreshed from the workbook.' } }); } catch (e) { await sendToDialog({ type: 'notice', ok: false, text: `Not refreshed: ${e.message}` }); throw e; }
+    else if (m.type === 'refresh') { // full screen's ⟳ (v0.33): the pane's latest data again, no workbook read
+      try { await sendToDialog({ ...(await fullData()), notice: { ok: true, text: 'Showing the pane’s latest. To read the workbook again (after a sheet edit or Data > Refresh All), close full screen and press ⟳ in the pane.' } }); } catch (e) { await sendToDialog({ type: 'notice', ok: false, text: `Not refreshed: ${e.message}` }); throw e; }
+    }
+    else if (m.type === 'lookup') { // v0.33: a patient searched for in full screen who is not in the list
+      await sendToDialog({ type: 'lookup-result', q: m.q, matches: await lookupPatient(m.q) });
     }
     else if (m.type === 'who-pick') { await pickWho(m.name, !!m.typed); } // "Switch user" in full screen; setWho tells it back
     else if (m.type === 'task-done') {
@@ -2967,7 +3089,7 @@
         const flow = await takeFlowFiles(list);
         const html = flow.html + (flow.rest.length ? await processResults(flow.rest, (s) => sendToDialog({ type: 'notice', ok: true, text: s })) : '');
         $('resultsResult').insertAdjacentHTML('beforeend', html); foldProgress();
-        await sendToDialog({ ...(await payload('prep')), notice: { ok: true, text: `Loaded ${list.map((f) => f.name).join(', ')}.` } });
+        await sendToDialog({ ...(await fullData('prep')), notice: { ok: true, text: `Loaded ${list.map((f) => f.name).join(', ')}.` } });
       } catch (e) {
         await sendToDialog({ type: 'notice', ok: false, text: e.message });
         throw e;
@@ -2986,7 +3108,7 @@
       try {
         const text = m.html != null ? await saveFeeSchedule(m.name, null, m.html) : await saveFeeSchedule(m.name, base64Bytes(m.base64));
         note('feeStatus', text, 'ok');
-        await sendToDialog({ ...(await payload('benefits')), notice: { ok: true, text } });
+        await sendToDialog({ ...(await fullData('benefits')), notice: { ok: true, text } });
       } catch (e) {
         await sendToDialog({ type: 'notice', ok: false, text: e.message });
         throw e;
@@ -3001,7 +3123,7 @@
     } else if (m.type === 'payer-pick') {
       try {
         await applyPayerChoice(m.name, m.choice);
-        await sendToDialog({ ...(await payload('config')), notice: { ok: true, text: `Saved the Sohar payer for ${m.name}.` } });
+        await sendToDialog({ ...(await fullData('config')), notice: { ok: true, text: `Saved the Sohar payer for ${m.name}.` } });
       } catch (e) { await sendToDialog({ type: 'notice', ok: false, text: `Payer not saved: ${e.message}` }); throw e; }
     } else if (m.type === 'goto') {
       await X.activate(String(m.sheet || ''));
@@ -3010,7 +3132,7 @@
         if (m.type === 'daily-list') await useDailyList();
         else await uploadImport((m.files || []).slice(0, 1).map(fileOf));
         const nf = (state.exports && state.exports.flow) ? state.exports.flow.length : 0;
-        await sendToDialog({ ...(await payload('import')), notice: { ok: true, text: `Report loaded: ${(state.patients || []).filter((p) => p['In Scope'] === 'Yes').length} patients in scope; ${nf} on the Flow file. ${$('wbStatus').textContent}` } });
+        await sendToDialog({ ...(await fullData('import')), notice: { ok: true, text: `Report loaded: ${(state.patients || []).filter((p) => p['In Scope'] === 'Yes').length} patients in scope; ${nf} on the Flow file. ${$('wbStatus').textContent}` } });
       } catch (e) { await sendToDialog({ type: 'notice', ok: false, text: e.message }); throw e; }
     } else if (m.type === 'cred-upload' || m.type === 'ir-upload' || m.type === 'clinic-back') {
       const files = (m.files || []).map(fileOf);
@@ -3020,7 +3142,7 @@
         else if (m.type === 'ir-upload') await uploadIr({ files, value: '' });
         else await bringBackClinicFiles(files);
         const text = ($(box) && $(box).innerText.trim()) || 'Done.';
-        await sendToDialog({ ...(await payload('config')), notice: { ok: true, text: text.slice(0, 600) } });
+        await sendToDialog({ ...(await fullData('config')), notice: { ok: true, text: text.slice(0, 600) } });
       } catch (e) { await sendToDialog({ type: 'notice', ok: false, text: e.message }); throw e; }
     } else if (m.type === 'clinic-file') {
       await saveClinicFile(m.location);
@@ -3031,7 +3153,7 @@
       await sendToDialog({ type: 'notice', ok: true, text: `Clinic Template Tool file for ${m.location} saved to Downloads (Excel on the web: see the pane for "Save in a new tab"). It has PHI: share it through MHS OneDrive or Teams only.` });
     } else if (m.type === 'guarantor-resubmit') {
       await resubmitGuarantors();
-      await sendToDialog({ ...(await payload('upload')), notice: { ok: true, text: 'Guarantors added to the discovery file. Save it again on this tab.' } });
+      await sendToDialog({ ...(await fullData('upload')), notice: { ok: true, text: 'Guarantors added to the discovery file. Save it again on this tab.' } });
     } else if (m.type === 'fee-defaults' && feesOn()) {
       await saveFeeDefaults(m.feePayer, m.toggles, m.by);
     } else if (m.type === 'fee-code-rule' && feesOn()) {
@@ -3136,7 +3258,12 @@
   }
   /** Run fn; show any error next to the step that failed (boxId) as well as in the header. */
   /** The step running now, for error messages (blank when none). */
+  // v0.33: how long each step took, for the console after a refresh (stepTimes).
+  const stepClock = { what: '', at: 0, list: [] };
   function step(what) {
+    const now = performance.now();
+    if (stepClock.what) stepClock.list.push([stepClock.what, Math.round(now - stepClock.at)]);
+    stepClock.what = what; stepClock.at = now;
     state.step = what;
     if (!boot.done && what) { const i = BOOT.findIndex(([, re]) => re && re.test(what)); if (i > boot.i) bootAt(i, boot.i === 2 && state.patients ? `${state.patients.length} patient${state.patients.length === 1 ? '' : 's'}` : null); }
   }
@@ -3151,14 +3278,15 @@
     return `${msg}${at}`;
   }
   async function guard(fn, boxId) {
-    try { await fn(); }
+    let kept;
+    try { kept = (await fn()) === KEEP; }
     catch (e) {
       console.error(e);
       const msg = `${state.step ? `While ${state.step}: ` : ''}${errText(e)}`;
       state.step = '';
       setStatus(`Something went wrong: ${msg}`, 'bad');
       if (boxId) note(boxId, `Something went wrong: ${msg}${e && e.code ? ` (${e.code})` : ''}`, 'bad');
-    }
+    } finally { if (!kept) invalidateFull(); } // v0.33: full screen's data is rebuilt on its next open
   }
   function progress(msg) {
     const box = $('resultsResult'); box.hidden = false;
