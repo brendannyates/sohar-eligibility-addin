@@ -1488,6 +1488,112 @@ ${s.note ? `<p class="muted note">${escH(s.note)}</p>` : ''}<div class="filters"
     return out;
   }
 
+  // ---------- v0.33 (Brendan, 12/8): Sohar Results for the current appointment list, and the patient lookup ----------
+  const isTestName = (v) => str(v).toLowerCase() === 'test';
+  /** True when a patient's (or a result row's) first or last name is "Test" (trimmed, any case; "Testa" is not). */
+  function isTestPatient(p) {
+    return !!p && [p['First Name'], p['Last Name'], p.firstName, p.lastName].some(isTestName);
+  }
+  const mrnNorm = (v) => str(v).replace(/^0+/, '');
+  /** MRNs (leading zeros dropped) of the list's patients, leaving out Test patients and patients with no MRN. */
+  function listMrns(patients) {
+    const out = new Set();
+    for (const p of patients || []) { const m = mrnNorm(p && p.MRN); if (m && !isTestPatient(p)) out.add(m); }
+    return out;
+  }
+  /**
+   * Sohar Results rows for the patients on the most recently uploaded appointment list only. A row stays when its MRN
+   * (never a PER- fallback) is a list patient's, and neither the row nor that patient is a Test patient. Rows with no
+   * MRN or no patient (unmatched, no identifiers) go. History, the outcomes ledger and Sohar Refs keep every result.
+   */
+  function relevantResults(rows, patients) {
+    const keep = listMrns(patients);
+    return (rows || []).filter((r) => { const m = mrnNorm(r && r.MRN); return !!m && keep.has(m) && !isTestPatient(r); });
+  }
+  /**
+   * Saved Sohar uploads (core.UPLOAD_COLS rows: Kind, Record JSON) -> Verification History rows, Source "Saved upload",
+   * for the patient lookup (checks from before Verification History started on 11/12 show too). A record's MRN is its
+   * id (tag removed) when Sohar made it on or after opts.mrnSince (before that, ids were Per Nbrs), else the MRN a Sohar
+   * Refs row (opts.refs) ties its ref to. Records with no MRN and payer tests (-T ids) are left out. Names become LASFIR
+   * here and go no further.
+   */
+  function historyFromUploads(saved, opts) {
+    const o = opts || {};
+    const since = o.mrnSince != null && str(o.mrnSince) !== '' ? C.soharTime(o.mrnSince) : NaN;
+    const refMrn = new Map();
+    for (const r of o.refs || []) { const ref = str(r['Sohar Ref']), m = str(r.MRN); if (ref && m && !m.startsWith(C.PER_PREFIX) && !refMrn.has(ref)) refMrn.set(ref, m); }
+    const out = [];
+    for (const s of saved || []) {
+      let rec; try { rec = JSON.parse(s.Record); } catch (e) { continue; }
+      if (!rec) continue;
+      const kind = str(s.Kind).toLowerCase() === 'discovery' ? 'discovery' : 'verification';
+      const { base, tag } = C.splitId(rec.id);
+      if (tag === 'T') continue;
+      const t = C.soharTime(rec.created || rec.resolved);
+      const legacy = !isNaN(since) && !isNaN(t) && t < since;
+      let mrn = base && !legacy ? base : '';
+      if (!mrn) for (const ref of C.refsOf(kind, rec)) if (refMrn.has(ref)) { mrn = refMrn.get(ref); break; }
+      if (!mrn) continue;
+      const row = Object.fromEntries(VERIFICATION_HISTORY_COLS.map((k) => [k, '']));
+      const last = str(rec.lastname || rec.subscriberlastname), first = str(rec.firstname || rec.subscriberfirstname);
+      Object.assign(row, { 'Pulled At': isoOf(rec.resolved || rec.created), LASFIR: last || first ? C.lasfir(last, first) : '', MRN: mrn, Source: 'Saved upload', 'Sohar Link': str(rec.url) });
+      if (kind === 'verification') {
+        const b = C.benefitFields(rec, { approachingPct: o.approachingPct });
+        const payerId = str(rec.payerid || rec._sentpayerid);
+        Object.assign(row, b, {
+          Kind: 'Verification', 'Sohar Status': str(rec.status) + (str(rec.statusreason) ? ` (${str(rec.statusreason)})` : ''),
+          'Sohar Payer': str(rec.payername), 'Sohar payerId': payerId, 'Benefit Flag': C.benefitFlag(b),
+          'Sohar ID': str(rec.verificationid || rec.requestid), 'Policy Key': policyKey(payerId, rec.memberid),
+        });
+      } else {
+        Object.assign(row, {
+          Kind: tag === 'G' ? 'Discovery (guarantor)' : 'Discovery', 'Sohar Status': str(rec.status || rec.state),
+          'Sohar Payer': str(rec.responsepayername), 'Sohar payerId': str(rec.responsepayerid), 'Sohar ID': str(rec.requestid),
+          'Policy Key': policyKey(rec.responsepayerid, rec.memberid),
+        });
+      }
+      for (const k of VERIFICATION_HISTORY_COLS) row[k] = row[k] == null ? '' : str(row[k]);
+      out.push(row);
+    }
+    return out;
+  }
+  /**
+   * The patient lookup: every MRN whose checks match q, an MRN (digits; leading zeros ignored) or a LASFIR (letters, 3
+   * or more: the start of a LASFIR). src: {history (Verification History), patient (the rotation's Patient History),
+   * uploads (historyFromUploads rows)}; the same Sohar ID once, Verification History first. Returns at most `max`
+   * (default 25) matches, newest check first: [{mrn, lasfir, latest, count, history, patient}].
+   */
+  function lookupHistory(q, src, max) {
+    const s = src || {};
+    const raw = str(q).toUpperCase().replace(/\s+/g, '');
+    const digits = /^\d+$/.test(raw) ? mrnNorm(raw) : '', letters = /^[A-Z,]+$/.test(raw) ? raw.replace(/,/g, '') : '';
+    if (!digits && letters.length < 3) return [];
+    const hit = (r) => (digits ? mrnNorm(r.MRN) === digits : str(r.LASFIR).toUpperCase().startsWith(letters));
+    const groups = new Map();
+    const at = (m) => { if (!groups.has(m)) groups.set(m, { mrn: m, lasfir: '', history: [], patient: [], ids: new Set() }); return groups.get(m); };
+    for (const r of (s.history || []).concat(s.uploads || [])) {
+      const m = mrnNorm(r.MRN);
+      if (!m || !hit(r)) continue;
+      const g = at(m), id = str(r['Sohar ID']);
+      if (id && g.ids.has(id)) continue;
+      if (id) g.ids.add(id);
+      g.history.push(r);
+      if (!g.lasfir && str(r.LASFIR)) g.lasfir = str(r.LASFIR);
+    }
+    for (const r of s.patient || []) {
+      const m = mrnNorm(r.MRN);
+      if (!m || !(hit(r) || groups.has(m))) continue;
+      const g = at(m);
+      g.patient.push(r);
+      if (!g.lasfir && str(r.LASFIR)) g.lasfir = str(r.LASFIR);
+    }
+    const whenOf = (r) => { const t = C.soharTime(r['Pulled At'] || r.When); return isNaN(t) ? 0 : t; };
+    return [...groups.values()].map((g) => {
+      const latest = g.history.concat(g.patient).reduce((a, r) => Math.max(a, whenOf(r)), 0);
+      return { mrn: g.mrn, lasfir: g.lasfir, latest: latest ? new Date(latest).toISOString() : '', count: g.history.length + g.patient.length, history: g.history, patient: g.patient };
+    }).sort((a, b) => (b.latest > a.latest ? 1 : b.latest < a.latest ? -1 : 0)).slice(0, max || 25);
+  }
+
   return { FLOW_COLS, FLOW_SHEET_COLS, isFlowFile, flowRecords, mergeFlow, flowFor, flowAmount, isSandbox, patientRecord, byPatient, upcomingOf, leadOf,
     FINANCIAL_NOTE_COLS, FINANCIAL_CATEGORIES, businessDays, dataFreshness, openTicketsOf, ticketList, balanceOf, financialNotesOf, addFinancialNote, ticketCounts, scrubCards,
     shortDate, plansOf, milestones, sinceLast, projection, projectionFromPlan, actionItems, leadLine,
@@ -1495,5 +1601,7 @@ ${s.note ? `<p class="muted note">${escH(s.note)}</p>` : ''}<div class="filters"
     PRECHECK_HEADERS, PRECHECK_ITEMS, PRECHECK_COLS, PRECHECK_CONFIG_ROWS, NOTE_MAX, visitKey, adminNames, reportVisits, precheckItems, patientNotes, setPrecheck,
     addPatientNote, prunePrecheck, freshness, FLOW_IMPORT_COLS, FLOW_IMPORT_CONFIG_ROWS, flowImportRows, flowImportFileName,
     // v0.31
-    PROVIDER_GROUPS, VERIFICATION_HISTORY_COLS, HISTORY_SOURCES, policyKey, historyFromResults, historyFromFlow, rotationIds, withSource, mergeHistory, policyTimeline, resetBasisFor, estimateDueFor, HTML_EXPORT_COLS, HTML_EXPORT_VIEWS, HTML_GLOBAL_FILTERS, ESTIMATE_RESULT_COLS, withEstimates, SOHAR_ESTIMATE, PR_CALC_ESTIMATE, estimateSourceOf, LEDGER_RESULT_COLS, LEDGER_LINK_COLS, ledgerResults, VISIT_PLAN_COLS, visitPlan, quotesByMrn, isSoharRunExport, htmlReport, htmlReportFileName, statusTone, soharLinkLabel, benefitMeter };
+    PROVIDER_GROUPS, VERIFICATION_HISTORY_COLS, HISTORY_SOURCES, policyKey, historyFromResults, historyFromFlow, rotationIds, withSource, mergeHistory, policyTimeline, resetBasisFor, estimateDueFor, HTML_EXPORT_COLS, HTML_EXPORT_VIEWS, HTML_GLOBAL_FILTERS, ESTIMATE_RESULT_COLS, withEstimates, SOHAR_ESTIMATE, PR_CALC_ESTIMATE, estimateSourceOf, LEDGER_RESULT_COLS, LEDGER_LINK_COLS, ledgerResults, VISIT_PLAN_COLS, visitPlan, quotesByMrn, isSoharRunExport, htmlReport, htmlReportFileName, statusTone, soharLinkLabel, benefitMeter,
+    // v0.33
+    isTestPatient, listMrns, relevantResults, historyFromUploads, lookupHistory };
 });

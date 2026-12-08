@@ -110,6 +110,19 @@ Hard rules:
   Config tabs send files and edits to the pane (`import-upload`, `daily-list`, `config-set`, `payer-pick`,
   `cred-upload`, `ir-upload`, `clinic-back`, `export-html`, `goto`). HTML exports are `record.htmlReport` pages (no
   network, no name / DOB / member ID columns), saved through `saveBinary`.
+- v0.33 (Brendan, 12/8: the pane and full screen were slow). Sohar Results, `state.results`, full screen and the tasks hold
+  only patients on the most recently uploaded appointment list, by MRN (`record.relevantResults`): no row with no MRN
+  or no patient, no Test patients (`record.isTestPatient`: first or last name "Test"). Verification History, Payer
+  Outcomes and Sohar Refs still get every result. Anyone else is reached by the patient lookup (`record.lookupHistory`
+  over Verification History, the rotation's Patient History and `record.historyFromUploads`; pane `lookupPatient`,
+  full screen `lookup` / `lookup-result`), LASFIR and MRN only. `excel.js` read cache: `refreshAll` and `processResults`
+  run between `beginReadCache` / `endReadCache`, so a table is read once per refresh; every write goes through
+  `writing([tables], fn)`, which forgets those tables before and after. A new write path must use it too. Full
+  screen gets `state.full` (`fullData`), built at the end of `refreshAll` and kept until something changes:
+  `guard` empties it unless the action returns `KEEP`, and `fromDialog` empties it for every message not in
+  `DIALOG_READ_ONLY`. Full screen's ⟳ re-sends it; only the pane's ⟳ re-reads the workbook. `payload()` must not read the
+  workbook beyond the small sheets it reads now: Power Query tables go through `queryRows`, saved uploads through
+  `state.uploads`.
 - Output table columns (`PATIENT_COLS`, `REVIEW_COLS`) must match the template workbook. Changing the column count means shipping a new `Sohar_Eligibility_Template.xlsx`; a rename of the same column is applied in place by `replaceTable` (v0.12 Review Per Nbr -> MRN).
 - The patient key is the MRN (`core.keyOf`, PER-<Per Nbr> fallback). Key on it, never on Per Nbr, in anything saved or sent to Sohar. `cfg.payerTests` is the Config settings; Payer Tests rows travel as `cfg.payerTestRows`.
 - `payer-rules.js` is shared byte-identical with the Clinic Template Tool and ESK Tracker repos: never edit it here alone. The real Payer Credential Rules table (OneDrive CSV, imported to the editable `Payer Credential Rules` sheet) never goes in this repo, a test, a fixture or the demo. Besse approval is a flag only.

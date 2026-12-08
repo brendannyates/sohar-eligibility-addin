@@ -1115,3 +1115,50 @@ test('fail-safe: an identical save failing at any sync, op or Excel close keeps 
     }
   }
 });
+
+// ---------- v0.33: read cache for one refresh ----------
+
+test('read cache: a refresh reads each table once, a write is fresh, and reads go to the workbook outside a refresh', async () => {
+  const m = createMock(), X = m.SoharExcel;
+  await X.writeUploads(C.UPLOAD_COLS, uploads(5, 'a'));
+  await X.writeTasks(C.TASK_COLS, tasks(3, 'a'));
+  X.beginReadCache();
+  assert.equal(X.readCacheOn(), true);
+  const first = await X.readUploads();
+  const before = m.syncCount();
+  const again = await X.readUploads();
+  assert.equal(m.syncCount(), before, 'the second read costs no sync');
+  assert.deepEqual(again, first);
+  again[0].Kind = 'changed'; again.pop();
+  assert.equal((await X.readUploads()).length, 5, 'changing what a read returned never changes the cache');
+  assert.equal((await X.readUploads())[0].Kind, first[0].Kind);
+  assert.deepEqual(await X.readTable('tblNoSuchTable', true), []);
+  const b2 = m.syncCount();
+  assert.deepEqual(await X.readTable('tblNoSuchTable', true), [], 'a missing table is remembered too');
+  await assert.rejects(X.readTable('tblNoSuchTable'), /is missing/);
+  assert.equal(m.syncCount(), b2);
+  // A write forgets the table: the next read is the new rows.
+  await X.writeUploads(C.UPLOAD_COLS, uploads(2, 'b'));
+  assert.deepEqual((await X.readUploads()).map((r) => r.Key), ['b-0', 'b-1']);
+  await X.setTaskDone('a Task Key 1', true);
+  assert.equal((await X.readTasks()).find((t) => t['Task Key'] === 'a Task Key 1').Done, 'Yes', 'setTaskDone forgets the tasks table');
+  X.endReadCache();
+  assert.equal(X.readCacheOn(), false);
+  const b3 = m.syncCount();
+  await X.readUploads();
+  assert.ok(m.syncCount() > b3, 'outside a refresh every read goes to the workbook');
+});
+
+test('read cache: the Import sheet is cached by copy and forgotten by writeImportRows', async () => {
+  const m = createMock(), X = m.SoharExcel;
+  await X.writeImportRows([['Per Nbr', 'Appt Dt'], ['1', '12/09/2026']]);
+  X.beginReadCache();
+  const rows = await X.readImportRows();
+  const before = m.syncCount();
+  rows[1][0] = 'changed';
+  assert.equal((await X.readImportRows())[1][0], '1');
+  assert.equal(m.syncCount(), before);
+  await X.writeImportRows([['Per Nbr', 'Appt Dt'], ['2', '12/10/2026']]);
+  assert.equal((await X.readImportRows())[1][0], '2');
+  X.endReadCache();
+});

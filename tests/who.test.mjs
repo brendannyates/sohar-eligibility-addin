@@ -75,7 +75,7 @@ test('wiring: names in document settings (no sheet), the loading and name screen
   // Dev Updates: seen ids relayed both ways over the dialog messages
   assert.match(app, /DevUpdates\.init\(\{ app: 'sohar'/);
   assert.match(dash, /DevUpdates\.init\(\{ app: 'sohar', send: inOffice \? \(m\) => toPane\(m\) : null \}\)/);
-  assert.match(app, /if \(window\.DevUpdates && DevUpdates\.receive\(m\)\) return;/);
+  assert.match(app, /if \(window\.DevUpdates && DevUpdates\.receive\(m\)\) return( KEEP)?;/);
   assert.match(dash, /if \(window\.DevUpdates && DevUpdates\.receive\(m\)\) return;/);
   assert.match(app, /DevUpdates\.setSend\(\(m\) => sendToDialog\(m\)\)/);
   assert.match(app, /DevUpdates\.dialogUrl\(/);

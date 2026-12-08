@@ -30,6 +30,9 @@
   let ivn = { visits: [], secondary: [] }; // v0.27 IVN export: [Per Nbr, {clinic: events}] and [Per Nbr, secondary payer] from the pane
   let savedAudits = { summary: [], lines: [] }; // v0.23.1: the last saved account audit per patient (audit.AUDIT_COLS rows)
   const take = C.messageAssembler();
+  // v0.33: one record per patient (record.byPatient), worked out once per set of rows instead of on every tile and keystroke.
+  let groupCache = { rows: null, groups: [] };
+  const patientGroups = () => (groupCache.rows === rows ? groupCache.groups : (groupCache = { rows, groups: REC.byPatient(rows) }).groups);
   // Flag pills come from the pane as a Pills column ("Medi-Cal; Re-verify"). Colors from rules.js.
   const PILL_COLOR = new Map(((window.SoharRules && window.SoharRules.PILLS) || []).map((p) => [p.label, p.color]));
   const pillsOf = (r) => String(r.Pills || '').split(';').map((s) => s.trim()).filter(Boolean);
@@ -58,8 +61,9 @@
       $('boot').hidden = true; refreshing(false);
       load(m);
       if (m.notice) notice(m.notice.text, m.notice.ok);
-      if (m.focus) showTab(m.focus === 'exports' ? 'upload' : m.focus);
-    } else if (m.type === 'notice') { notice(m.text, m.ok); $('upState').textContent = ''; $('impState').textContent = ''; $('cfgState').textContent = ''; refreshing(false); }
+      if (m.focus && m.focus.startsWith('lookup:')) startLookup(m.focus.slice(7), true); // v0.33: "Open in full screen" from the pane's lookup
+      else if (m.focus) showTab(m.focus === 'exports' ? 'upload' : m.focus);
+    } else if (m.type === 'lookup-result') { gotLookup(m); } else if (m.type === 'notice') { notice(m.text, m.ok); $('upState').textContent = ''; $('impState').textContent = ''; $('cfgState').textContent = ''; refreshing(false); }
     else if (m.type === 'audits') {
       savedAudits = m.audits || { summary: [], lines: [] };
       if (m.notice) notice(m.notice.text, m.notice.ok);
@@ -70,7 +74,7 @@
   }
   function refreshing(on) {
     const b = $('btnDRefresh'); if (!b) return;
-    b.disabled = !!on; b.classList.toggle('spin', !!on); b.dataset.tip = on ? 'Reading the workbook…' : 'Refresh';
+    b.disabled = !!on; b.classList.toggle('spin', !!on); b.dataset.tip = on ? 'Getting the pane’s latest…' : 'Show the pane’s latest';
   }
   function toPane(obj) {
     if (!inOffice) { notice('Demo mode: nothing is sent to Excel.', false); return; }
@@ -96,17 +100,17 @@
     if (m.who) setWhoFrom(m.who);
     fees = F && m.fees && m.fees.on ? m.fees : null;
     renderFeeBar(); renderUpdated();
-    const people = REC.byPatient(rows).length;
+    const people = patientGroups().length;
     const gFlags = Object.values(profiles).filter((p) => (p.checks || []).some((c) => /^(high|medium)$/.test(c.severity))).length;
     $('dStatus').textContent = rows.length
       ? `${people} patient${people === 1 ? '' : 's'} (${rows.length} Sohar results), ${tasks.filter(open).length} open NextGen tasks${asOf ? `, appointments from ${C.fmtDate(asOf)}` : ''}${flow.length ? `, ${flow.length} Sohar Flow visit${flow.length === 1 ? '' : 's'}` : ''}${gFlags ? `, ${gFlags} guarantor / subscriber check${gFlags === 1 ? '' : 's'}` : ''}.`
       : 'No Sohar results yet. Upload the verification and discovery outputs on the Upload & save tab.';
     $('dStatus').className = `status ${rows.length ? 'ok' : 'bad'}`;
     // Tiles count patients (v0.20: one record per MRN): a patient counts in each queue any of their results is in.
-    const q = (name) => REC.byPatient(rows).filter((g) => g.queues.includes(name)).length;
-    $('tAct').textContent = q('Action needed'); $('tUnm').textContent = q('Unmatched');
+    const q = (name) => patientGroups().filter((g) => g.queues.includes(name)).length;
+    $('tAct').textContent = q('Action needed'); // v0.33: no Unmatched tile (Sohar Results holds list patients only)
     $('tPen').textContent = q('Pending'); $('tClr').textContent = q('Clear');
-    const leads = REC.byPatient(rows).map((g) => g.row); // benefit tiles: each patient's most recent result
+    const leads = patientGroups().map((g) => g.row); // benefit tiles: each patient's most recent result
     $('tDedMet').textContent = leads.filter(BEN.dedMet).length; $('tDedAppr').textContent = leads.filter(BEN.dedAppr).length;
     $('tOopMet').textContent = leads.filter(BEN.oopMet).length; $('tOopAppr').textContent = leads.filter(BEN.oopAppr).length;
     $('benNote').hidden = !rows.length || rows.some((x) => x['Deductible Status'] || x['OOP Status']);
@@ -185,7 +189,7 @@
     return rows.filter((r) => shared(r) && (!qv || r['Work Queue'] === qv) && (!bv || BEN[bv](r)));
   }
   /** One entry per patient (record.byPatient) when any of the patient's results passes `pass`. */
-  const patientsWhere = (pass) => REC.byPatient(rows).filter((g) => g.rows.some(pass));
+  const patientsWhere = (pass) => patientGroups().filter((g) => g.rows.some(pass));
   const moreText = (g) => (g.resultCount > 1 ? ` · ${g.resultCount} results` : '');
   function filteredTasks() {
     const dv = $('fDone').value, kv = $('fTask').value;
@@ -196,6 +200,7 @@
   function render() {
     $('taskCount').textContent = tasks.filter(open).length || '';
     renderPrep(); renderBenefits(); renderWorklist(); renderTasks(); renderMessage(); renderClinicLists(); renderLearning(); renderGuarantorCall(); renderTickets();
+    renderLookupBar();
   }
   /** v0.30 Billing tickets tab: open tickets (Power Query from BillingMaster) by clinic, status and age, and the list. */
   function renderTickets() {
@@ -294,7 +299,7 @@
     const qv = $('fQueue').value, bv = $('fBen').value;
     const groups = patientsWhere((r) => shared(r) && (!qv || r['Work Queue'] === qv) && (!bv || BEN[bv](r))), gOf = new Map(groups.map((g) => [g.row, g]));
     list = groups.map((g) => g.row);
-    $('shown').textContent = `Showing ${list.length} of ${REC.byPatient(rows).length} patients (${rows.length} Sohar results; the most recent result stands for each patient)`;
+    $('shown').textContent = `Showing ${list.length} of ${patientGroups().length} patients (${rows.length} Sohar results; the most recent result stands for each patient)`;
     const st = (s) => ({ Met: 'met', Approaching: 'appr' }[s] || '');
     $('tbl').querySelector('tbody').innerHTML = list.map((r) => `<tr class="q-${queueClass(r['Work Queue'])}" data-key="${esc(keyOf(r) + '|' + r['Sohar Ref'])}" tabindex="0">
       ${cell([r['Next Appt'], r['Next Time']].filter(Boolean).join(' '))}${cell(r['Next Location'])}${cell(name(r))}${cell(idText(r))}<td class="pillc">${pillsHtml(r)}${guarFlag(r)}${precheckPill(r)}</td>${cell(r['Sent As'] + moreText(gOf.get(r)))}
@@ -1500,14 +1505,87 @@
     $('vNote').textContent = name === 'prep' || name === 'worklist' || name === 'benefits'
       ? `${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })} · select a patient to open their record` : '';
     $('sharedFilters').hidden = name === 'upload' || name === 'import' || name === 'config' || name === 'clinic' || name === 'learning' || name === 'tickets';
-    hideDetail();
+    hideDetail(); renderLookupBar();
   }
+
+  // ---------- v0.33: patient lookup (Brendan, 12/8): anyone, from every Sohar check on file; the pane searches ----------
+  let lookup = { q: '', matches: null, busy: false, open: false };
+  const mrnOf = (r) => String((r && r.MRN) ?? '').trim().replace(/^0+/, '');
+  const lookupable = (q) => /^\d+$/.test(q) || /^[A-Za-z,]{3,}$/.test(q.replace(/\s+/g, ''));
+  /** Under the search box: an offer to search all history, then what it found. */
+  function renderLookupBar() {
+    const bar = $('lookupBar');
+    if (!bar) return;
+    const q = $('fText').value.trim();
+    if (!q || !lookupable(q) || $('sharedFilters').hidden) { bar.hidden = true; return; }
+    bar.hidden = false;
+    if (lookup.q === q && lookup.busy) { bar.innerHTML = `<p class="hint">Searching every Sohar check on file for “${esc(q)}”…</p>`; return; }
+    if (lookup.q === q && lookup.matches) {
+      bar.innerHTML = !lookup.matches.length ? `<p class="hint">No Sohar checks on file for “${esc(q)}”.</p>`
+        : `<p class="hint">Every Sohar check on file for “${esc(q)}”${lookup.matches.length >= 25 ? ' (first 25)' : ''}:</p><div class="lookup-hits">${lookup.matches.map((m) => `<button type="button" class="lookup-hit" data-lookup="${esc(m.mrn)}"><b>${esc(m.lasfir || '—')}</b> <span class="hint">MRN ${esc(m.mrn)} · ${m.count} check${m.count === 1 ? '' : 's'}${m.latest ? ` · latest ${esc(sd(m.latest))}` : ''}</span> ${m.onList ? tag('green', 'On the list') : tag('grey', 'Not on the list')}</button>`).join('')}</div>`;
+      return;
+    }
+    bar.innerHTML = `<button type="button" class="link" id="btnLookupAll">Search every Sohar check on file for “${esc(q)}”, patients not on the current list too</button>`;
+  }
+  function startLookup(q, open) {
+    q = String(q || '').trim();
+    if (!lookupable(q)) return;
+    if (open && $('fText').value.trim() !== q) { $('fText').value = q; render(); }
+    lookup = { q, matches: null, busy: true, open: !!open };
+    renderLookupBar();
+    if (inOffice) toPane({ type: 'lookup', q });
+    else gotLookup({ q, matches: REC.lookupHistory(q, { history: checks.history, patient: checks.patient }).map((m) => ({ ...m, onList: rows.some((r) => mrnOf(r) === m.mrn) })) }); // demo: the checks already here
+  }
+  function gotLookup(m) {
+    if (String(m.q || '').trim() !== lookup.q) return; // an older search
+    lookup.matches = m.matches || []; lookup.busy = false;
+    renderLookupBar();
+    if (lookup.open) {
+      const want = lookup.q.replace(/^0+/, '');
+      const hit = lookup.matches.find((x) => x.mrn === want) || (lookup.matches.length === 1 ? lookup.matches[0] : null);
+      if (hit) openLookup(hit);
+    }
+  }
+  /** A patient on the list opens their record; anyone else opens a history-only view (every check, one list per policy). */
+  function openLookup(m) {
+    const r = rows.find((x) => mrnOf(x) === m.mrn);
+    if (r) { showDetail(`${keyOf(r)}|${r['Sohar Ref'] || ''}`); return; }
+    hideDetail();
+    const tl = REC.policyTimeline(m.history, m.patient, m.mrn);
+    const money = (v) => (v === '' || v == null ? '' : usd(v));
+    const latest = tl.map((g) => { const x = g.rows[0];
+      return `<tr><td><b>${esc(g.payer || 'Unknown payer')}</b>${g.policyKey ? `<br><span class="hint">${esc(g.payerId)} ending ${esc(g.last4 || '?')}</span>` : ''}</td><td>${esc(x['Sohar Status'] || '—')}</td><td>${esc(sd(x['Pulled At']) || '')}</td><td>${esc(x.Plan || '')}</td><td>${esc(money(x['Deductible Remaining']))}</td><td>${esc(money(x['OOP Remaining']))}</td></tr>`; }).join('');
+    const box = $('detail');
+    box.innerHTML = `<div class="pv pv-lookup">
+      <aside class="pv-side" aria-label="Patient">
+        <button type="button" class="pv-back" id="btnHide">← All patients</button>
+        <div class="pv-who"><div class="pv-name"><h2 id="pvTitle">${esc(m.lasfir || 'Patient')}</h2><span class="pv-mrn">MRN ${esc(m.mrn)}</span></div>
+          <div class="pv-pills">${tag('grey', 'Not on the current list')}</div></div>
+      </aside>
+      <div class="pv-main" role="region" aria-label="Sohar checks on file">
+        <p class="hint">Not on the current appointment list, so there are no visits, tasks or estimates here. Every Sohar check on file: Verification History, the rotation and saved uploads.</p>
+        ${tl.length ? `<section class="pv-card"><h4>Latest check per policy</h4><table class="watch"><thead><tr><th>Policy</th><th>Status</th><th>Checked</th><th>Plan</th><th>Deductible left</th><th>OOP left</th></tr></thead><tbody>${latest}</tbody></table></section>` : ''}
+        ${checksByPolicyHtml(m.mrn, m) || '<p class="hint">No checks on file.</p>'}
+      </div></div>`;
+    box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-labelledby', 'pvTitle');
+    box.hidden = false;
+    if (!$('detailBackdrop')) { const bd = document.createElement('div'); bd.className = 'backdrop'; bd.id = 'detailBackdrop'; bd.addEventListener('click', hideDetail); document.body.append(bd); }
+    fitDetail();
+    $('btnHide').focus();
+  }
+  $('lookupBar').addEventListener('click', (e) => {
+    if (e.target.closest('#btnLookupAll')) { startLookup($('fText').value.trim()); return; }
+    const b = e.target.closest('[data-lookup]');
+    const m = b && lookup.matches && lookup.matches.find((x) => x.mrn === b.dataset.lookup);
+    if (m) openLookup(m);
+  });
 
   // ---------- v0.31: Import and Config tabs (every workbook write goes to the pane) ----------
   let cfgData = null, daily = null, checks = { history: [], patient: [] };
   /** v0.31: every check of this patient, one list per policy (record.policyTimeline), newest first. */
-  function checksByPolicyHtml(k) {
-    const tl = REC.policyTimeline(checks.history, checks.patient, k);
+  function checksByPolicyHtml(k, src) {
+    const sr = src || checks;
+    const tl = REC.policyTimeline(sr.history, sr.patient, k);
     if (!tl.length) return '';
     const row = (r) => `<div class="pv-pitem"><b>${esc(r.Kind || 'Check')}</b> · ${esc(sd(r['Pulled At']) || r['Pulled At'])} · ${esc(r['Sohar Status'] || '—')} <span class="hint">${esc(r.Source || '')}</span>${/^https:\/\//.test(r['Sohar Link'] || '') ? ` <a href="${esc(r['Sohar Link'])}" target="_blank" rel="noopener">Sohar</a>` : ''}</div>`;
     return `<section class="pv-card pv-prev"><h4>Checks by policy</h4>${tl.map((g, i) => `<details${i === 0 ? ' open' : ''}><summary><b>${esc(g.payer || 'Unknown payer')}</b> <span class="hint">${esc([g.policyKey ? `${g.payerId} ending ${g.last4 || '?'}` : '', `${g.rows.length} check${g.rows.length === 1 ? '' : 's'}`].filter(Boolean).join(' · '))}</span></summary>${g.rows.map(row).join('')}</details>`).join('')}</section>`;
@@ -1862,7 +1940,10 @@
       // v0.31: made-up checks for one patient on two policies (the old one stays after a new one is found).
       checks: { history: [
         { MRN: '80100', 'Pulled At': '2026-11-10T15:00:00.000Z', Kind: 'Verification', 'Sohar Status': 'complete.eligible', 'Sohar Payer': 'Blue Shield of California', 'Policy Key': '94036#0101', Source: 'Import', 'Sohar ID': 'demo-v1' },
-        { MRN: '80100', 'Pulled At': '2026-09-02T15:00:00.000Z', Kind: 'Verification', 'Sohar Status': 'complete.eligible', 'Sohar Payer': 'Synth Mutual', 'Policy Key': '00001#7777', Source: 'Flow', 'Sohar ID': 'demo-v0' }],
+        { MRN: '80100', 'Pulled At': '2026-09-02T15:00:00.000Z', Kind: 'Verification', 'Sohar Status': 'complete.eligible', 'Sohar Payer': 'Synth Mutual', 'Policy Key': '00001#7777', Source: 'Flow', 'Sohar ID': 'demo-v0' },
+        // v0.33: a made-up patient who is not on the list, for the lookup (#lookup:80999)
+        { MRN: '80999', LASFIR: 'DEMPAT', 'Pulled At': '2026-11-20T15:00:00.000Z', Kind: 'Verification', 'Sohar Status': 'complete.eligible', 'Sohar Payer': 'Synth Mutual', Plan: 'Synth Gold PPO', 'Deductible Remaining': '250', 'OOP Remaining': '1800', 'Policy Key': '00001#4242', Source: 'Saved upload', 'Sohar ID': 'demo-v9' },
+        { MRN: '80999', LASFIR: 'DEMPAT', 'Pulled At': '2026-08-14T15:00:00.000Z', Kind: 'Verification', 'Sohar Status': 'complete.ineligible', 'Sohar Payer': 'Synth Mutual', 'Policy Key': '00001#4242', Source: 'Import', 'Sohar ID': 'demo-v8' }],
         patient: [{ 'Row Key': 'demo-r1', MRN: '80100', When: '2026-10-20T14:00:00Z', Kind: 'Verification', Detail: 'complete.eligible · Blue Shield of California', Source: 'Rotation', Ref: 'demo-r1' }] },
       lastUpdated: { report: new Date(Date.now() - 2 * 36e5).toISOString(), sohar: new Date(Date.now() - 3 * 864e5).toISOString(), flow: new Date().toISOString() } });
     // #patient opens the first demo patient's record (for checking the layout), #patient/<section> a section of it;
@@ -1895,6 +1976,7 @@
         renderEstimatePanel(estOver.per, estOver.row);
       }
     }
+    else if (/^#lookup:/.test(location.hash)) startLookup(decodeURIComponent(location.hash.slice(8)), true);
     else if (location.hash) showTab(location.hash.slice(1) === 'exports' ? 'upload' : location.hash.slice(1));
   }
 

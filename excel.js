@@ -33,6 +33,12 @@
   }
 
   async function readImportRows() {
+    if (readCache && readCache.has('#import')) return readCache.get('#import').map((r) => r.slice());
+    const rows = await readImportRowsNow();
+    if (readCache) readCache.set('#import', rows.map((r) => r.slice()));
+    return rows;
+  }
+  async function readImportRowsNow() {
     return run(async (ctx) => {
       const ws = ctx.workbook.worksheets.getItemOrNullObject(SHEETS.import); ws.load('isNullObject');
       await ctx.sync();
@@ -186,14 +192,33 @@
     return true;
   }
 
+  // v0.33 read cache: one refresh reads each table once (it used to read Sohar Uploads 3 times, Import 4, Config and the
+  // Payer Map about 5). Only while a refresh runs (beginReadCache / endReadCache); every other read goes to the
+  // workbook. Any write to a table forgets it, before and after the write. Cached as Excel returned the cells; rows are
+  // built anew on each read, so a caller changing what it got never changes the cache.
+  let readCache = null;
+  function beginReadCache() { readCache = new Map(); }
+  function endReadCache() { readCache = null; }
+  const readCacheOn = () => !!readCache;
+  function forget(...names) { if (readCache) for (const n of names) { readCache.delete(n); readCache.delete(`?${n}`); } }
+  /** Runs a write with the tables it touches forgotten by the read cache before and after (even when it fails). */
+  async function writing(names, fn) {
+    forget(...names);
+    try { return await fn(); } finally { forget(...names); }
+  }
+  const rowsOf = (c) => c.values.filter((r) => r.some((v) => v !== '' && v != null)).map((r) => Object.fromEntries(c.headers.map((k, i) => [k, r[i]])));
+  const missingTable = (tableName) => new Error(`Table ${tableName} is missing. Use the Sohar Eligibility template workbook.`);
+
   /** Table rows as objects. Throws if the table is missing, unless missingOk (then []). Other errors always throw. */
   async function readTable(tableName, missingOk) {
-    return run(async (ctx) => {
+    if (readCache && readCache.has(tableName)) {
+      const c = readCache.get(tableName);
+      if (c.missing) { if (missingOk) return []; throw missingTable(tableName); }
+      return rowsOf(c);
+    }
+    const c = await run(async (ctx) => {
       const t = await settle(ctx, tableName);
-      if (!t) {
-        if (missingOk) return [];
-        throw new Error(`Table ${tableName} is missing. Use the Sohar Eligibility template workbook.`);
-      }
+      if (!t) return { missing: true };
       const h = t.getHeaderRowRange(); h.load('values');
       const b = t.getDataBodyRange(); b.load('rowIndex,columnIndex,rowCount,columnCount');
       await ctx.sync();
@@ -205,10 +230,11 @@
         await ctx.sync();
         for (const r of rg.values) values.push(r);
       }
-      return values
-        .filter((r) => r.some((v) => v !== '' && v != null))
-        .map((r) => Object.fromEntries(headers.map((k, i) => [k, r[i]])));
+      return { headers, values };
     });
+    if (readCache) readCache.set(tableName, c);
+    if (c.missing) { if (missingOk) return []; throw missingTable(tableName); }
+    return rowsOf(c);
   }
   // For tables the add-in creates on first use: missing means "nothing saved yet"; any other error stops the run
   // so a failed read can never be mistaken for an empty table and overwritten.
@@ -262,7 +288,7 @@
    * Add Config rows that are missing (by Setting), with their plain-English description in the third column when the
    * table has one. Existing rows are never changed. rows: [{setting, value, what}]. Returns the settings added.
    */
-  async function ensureConfigRows(rows) {
+  async function ensureConfigRowsNow(rows) {
     return run(async (ctx) => {
       const t = ctx.workbook.tables.getItem(TABLES.config);
       const h = t.getHeaderRowRange(); h.load('values');
@@ -309,7 +335,7 @@
    * the row's value (new automatic rows leave it blank). It is always written as text MM/DD/YYYY; an older date
    * serial on a row that is rewritten becomes that text too. Other columns on an updated row are kept.
    */
-  async function upsertPayerMapMany(entries, opts) {
+  async function upsertPayerMapManyNow(entries, opts) {
     if (!entries || !entries.length) return 0;
     const C = root.SoharCore;
     // A workbook that starts on the built-in payer knowledge has no Payer Map yet: make it on the first save.
@@ -380,7 +406,7 @@
    * Replace all body rows of a template table with `rows` (array of objects keyed by column header).
    * Not fail-safe (rewritten in place); these tables are rebuilt from the Import sheet on every refresh.
    */
-  async function replaceTable(tableName, cols, rows) {
+  async function replaceTableNow(tableName, cols, rows) {
     return replaceTableInPlace(tableName, cols, rows).catch((e) => {
       if (!/is missing|columns; this version/.test(e.message)) e.message = `Writing ${tableName} failed: ${e.message}. That table may be incomplete; click refresh (⟳) to rebuild it.`;
       throw e;
@@ -512,7 +538,7 @@
   const canInsertWorkbook = () => Office.context.requirements.isSetSupported('ExcelApi', '1.13');
 
   /** Replace the Import sheet with CSV rows, written as text so IDs and ZIPs keep leading zeros. */
-  async function writeImportRows(rows) {
+  async function writeImportRowsNow(rows) {
     const width = rows.reduce((m, r) => Math.max(m, r.length), 0);
     const grid = rows.map((r) => { const o = r.slice(); while (o.length < width) o.push(''); return o; });
     const failed = (s) => (e) => { e.message = `Could not load the report (${s}): ${e.message}. The Import sheet was not changed.`; throw e; };
@@ -690,7 +716,7 @@
    * v0.26: the lines moved onto the Account Audits sheet (audit.AUDIT_SHEET_COLS). Once they are saved there, the old
    * Account Audit Lines sheet goes. Only that sheet, only when hidden (a sheet someone made visible is left alone).
    */
-  async function dropAccountAuditLines() {
+  async function dropAccountAuditLinesNow() {
     return run(async (ctx) => {
       const ws = ctx.workbook.worksheets.getItemOrNullObject('Account Audit Lines'); ws.load('isNullObject,visibility');
       await ctx.sync();
@@ -816,7 +842,7 @@
 
   // Header-only table creation (the clinic inbox, and the Payer Map in a workbook that starts without one), fail-safe
   // as described above. spec: {sheet, table}. label / retry word the errors.
-  async function createHeaderTable(spec, cols, label, retry) {
+  async function createHeaderTableNow(spec, cols, label, retry) {
     const failed = (s) => (e) => { e.message = `Could not set up ${label} (${s}): ${e.message}. Nothing else in the workbook changed; try again.`; throw e; };
     return run(async (ctx) => {
       const wb = ctx.workbook;
@@ -863,12 +889,17 @@
 
   /** True when the workbook has this table (used to tell the Sohar template from a clinic file). */
   async function tableExists(tableName) {
-    return run(async (ctx) => {
+    const k = `?${tableName}`;
+    if (readCache && readCache.has(k)) return readCache.get(k);
+    if (readCache && readCache.has(tableName)) return !readCache.get(tableName).missing;
+    const yes = await run(async (ctx) => {
       const t = ctx.workbook.tables.getItemOrNullObject(tableName);
       t.load('isNullObject');
       await ctx.sync();
       return !t.isNullObject;
     });
+    if (readCache) readCache.set(k, yes);
+    return yes;
   }
 
   /** A clinic file saved by the Admin tab: {meta, rows, review}, or null when this is not one. */
@@ -882,7 +913,7 @@
   }
 
   /** Mark one NextGen task done (or not) by Task Key. */
-  async function setTaskDone(key, done) {
+  async function setTaskDoneNow(key, done) {
     return run(async (ctx) => {
       const t = await settle(ctx, TASKS_TABLE);
       if (!t) return;
@@ -914,7 +945,7 @@
    * table is on the staging sheet and the next read, save or pane open finishes it (rescue). Writes cells first and
    * makes the table in one step: no table resize (that path left Sohar Results empty in Excel).
    */
-  async function writeAddinTable(sheetName, tableName, cols, rows, activate, opts) {
+  async function writeAddinTableNow(sheetName, tableName, cols, rows, activate, opts) {
     const own = OWNED[tableName] || { sheet: sheetName };
     const pct = new Set((opts && opts.pctCols) || []);
     const values = rows.map((r) => cols.map((c) => { const v = cellOf(r, c); return v == null ? '' : v; }));
@@ -1079,7 +1110,7 @@
   /** Sheets that saves since the last call left alone (same rows already there), then cleared. */
   function takeUnchanged() { const out = [...unchangedSheets]; unchangedSheets.clear(); return out; }
 
-  async function setConfigValue(setting, value) {
+  async function setConfigValueNow(setting, value) {
     return run(async (ctx) => {
       const t = ctx.workbook.tables.getItem(TABLES.config);
       const b = t.getDataBodyRange(); b.load('values');
@@ -1125,7 +1156,18 @@
   }
   const docUrl = () => { try { return Office.context.document.url || ''; } catch (e) { return ''; } };
 
-  root.SoharExcel = { getDoc, setDoc, refreshDoc, docUrl, SHEETS, TABLES, readImportRows, readTable, readConfig, readPayerMap, readSoharPayers, upsertPayerMap, upsertPayerMapMany, replaceTable,
+  // v0.33: every write goes through `writing`, so the refresh's read cache never hands back what was there before it.
+  function writeAddinTable(sheetName, tableName, cols, rows, activate, opts) { return writing([tableName], () => writeAddinTableNow(sheetName, tableName, cols, rows, activate, opts)); }
+  function replaceTable(tableName, cols, rows) { return writing([tableName], () => replaceTableNow(tableName, cols, rows)); }
+  function writeImportRows(rows) { return writing(['#import'], () => writeImportRowsNow(rows)); }
+  function ensureConfigRows(rows) { return writing([TABLES.config], () => ensureConfigRowsNow(rows)); }
+  function setConfigValue(setting, value) { return writing([TABLES.config], () => setConfigValueNow(setting, value)); }
+  function upsertPayerMapMany(entries, opts) { return writing([TABLES.payerMap], () => upsertPayerMapManyNow(entries, opts)); }
+  function createHeaderTable(spec, cols, label, retry) { return writing([spec.table], () => createHeaderTableNow(spec, cols, label, retry)); }
+  function setTaskDone(key, done) { return writing([TASKS_TABLE], () => setTaskDoneNow(key, done)); }
+  function dropAccountAuditLines() { return writing(['tblAccountAuditLines'], () => dropAccountAuditLinesNow()); }
+
+  root.SoharExcel = { beginReadCache, endReadCache, readCacheOn, getDoc, setDoc, refreshDoc, docUrl, SHEETS, TABLES, readImportRows, readTable, readConfig, readPayerMap, readSoharPayers, upsertPayerMap, upsertPayerMapMany, replaceTable,
     readPayerEvidence, writePayerEvidence, tableExists, readClinicFile, ensureConfigRows,
     readPayerOutcomes, writePayerOutcomes, readPayerMapLog, writePayerMapLog, appendPayerMapLog, writePayerLearning,
     readSoharRefs, writeSoharRefs, readReverifyRequests, writeReverifyRequests, FEE_TABLES, readFee, writeFee,
